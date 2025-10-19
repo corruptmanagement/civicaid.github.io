@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>CIVIC AID AI — Live Camera Assistant</title>
+<link rel="preload" as="script" href="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd" />
+<style>
+  body{margin:0;font-family:Arial,sans-serif;background:#0b1220;color:#e6eef6;display:flex;flex-direction:column;align-items:center;padding:16px}
+  h1{margin-bottom:12px; position: relative;}
+  video{border-radius:12px;margin-bottom:12px; transform: scaleX(-1);}
+  button{font-size:16px;padding:12px 20px;margin:6px;border-radius:8px;border:none;background:#1fb6ff;color:#022;cursor:pointer}
+  button:disabled{background:#555;color:#999;cursor:not-allowed}
+  #output{margin-top:12px;background:rgba(255,255,255,0.03);padding:12px;border-radius:8px;width:100%;max-width:480px;min-height:60px}
+  .error{color:#ff4d4f}
+  #progress-container{width:100%;max-width:480px;height:10px;background:#333;border-radius:5px;margin-bottom:12px;overflow:hidden;}
+  #progress-bar{width:0%;height:100%;background:#1fb6ff;transition:width 0.3s, background 0.5s, opacity 1s;}
+</style>
+</head>
+<body>
+<h1>CIVIC AID AI — Live Camera Assistant</h1>
+<div id="progress-container"><div id="progress-bar"></div></div>
+<video id="camera" width="400" height="300" autoplay muted playsinline></video>
+<div>
+  <button id="describe-btn" disabled>🎥 Describe Scene (Loading Model...)</button>
+  <button id="read-text-btn">📄 Read Text</button>
+</div>
+<div id="output">Initializing AI Vision System...</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@v5.0.3/dist/tesseract.min.js"></script>
+<script>
+const video=document.getElementById('camera');
+const output=document.getElementById('output');
+const describeBtn=document.getElementById('describe-btn');
+const readTextBtn=document.getElementById('read-text-btn');
+const progressBar=document.getElementById('progress-bar');
+
+let model;
+let ocrWorker=null, ocrTimer=null;
+const OCR_TIMEOUT=2*60*1000;
+
+async function startCamera(){
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    output.innerHTML=`<span class='error'>Camera API not supported. Use a modern browser.</span>`;
+    return;
+  }
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({video:true});
+    video.srcObject=stream;
+  }catch(err){
+    output.innerHTML=`<span class='error'>Camera access failed: ${err}. Ensure HTTPS or localhost and grant permissions.</span>`;
+    console.error(err);
+  }
+}
+startCamera();
+
+(async()=>{ try{ await tf.setBackend('webgl'); await tf.ready(); console.log('Backend:', tf.getBackend());}catch(err){console.warn('WebGL setup failed:',err);} })();
+
+async function loadModel(){
+  output.innerText='Loading object model...';
+  progressBar.style.width='0%';
+  try{
+    model=await cocoSsd.load({base:'lite_mobilenet_v2'});
+    progressBar.style.width='100%';
+    output.innerText='✅ Model ready! You can now describe scenes.';
+    describeBtn.disabled=false;
+    describeBtn.innerText='🎥 Describe Scene';
+    speak('VisionMate is ready.');
+    // Play short ready chime
+    const ctx=new (window.AudioContext||window.webkitAudioContext)();
+    const o=ctx.createOscillator();
+    const g=ctx.createGain();
+    o.connect(g); g.connect(ctx.destination); o.type='sine'; o.frequency.value=440; g.gain.setValueAtTime(0.1,ctx.currentTime);
+    o.start(); o.stop(ctx.currentTime+0.3);
+    // Fade out progress bar
+    setTimeout(()=>{ progressBar.style.transition='opacity 1s'; progressBar.style.opacity='0';},2000);
+  }catch(err){
+    output.innerHTML=`<span class='error'>Model load failed: ${err}</span>`;
+    console.error(err);
+  }
+}
+loadModel();
+
+async function initOCRWorker(){ if(ocrWorker) return; ocrWorker=await Tesseract.createWorker({corePath:'https://cdn.jsdelivr.net/npm/tesseract.js-core@v5.0.3',workerPath:'https://cdn.jsdelivr.net/npm/tesseract.js@v5.0.3/dist/worker.min.js',langPath:'https://tessdata.projectnaptha.com/4.0.0_fast',logger:m=>console.log(m)}); await ocrWorker.load(); await ocrWorker.loadLanguage('eng'); await ocrWorker.initialize('eng');}
+function resetOCRTimer(){if(ocrTimer)clearTimeout(ocrTimer);ocrTimer=setTimeout(async()=>{if(ocrWorker){await ocrWorker.terminate();ocrWorker=null;output.innerText='Text reader sleeping to save memory. Click Read Text to wake it up.';}},OCR_TIMEOUT);}
+
+readTextBtn.addEventListener('click',async()=>{
+  if(!video.srcObject){ output.innerHTML=`<span class='error'>Camera not connected. Grant permissions or use HTTPS/localhost.</span>`; return; }
+  await initOCRWorker(); resetOCRTimer(); output.innerText='Reading text...';
+  const canvas=document.createElement('canvas'); canvas.width=640; canvas.height=480;
+  const ctx=canvas.getContext('2d'); ctx.drawImage(video,0,0,canvas.width,canvas.height);
+  const imageData=ctx.getImageData(0,0,canvas.width,canvas.height);
+  for(let i=0;i<imageData.data.length;i+=4){const avg=(imageData.data[i]+imageData.data[i+1]+imageData.data[i+2])/3;const val=avg>128?255:0;imageData.data[i]=imageData.data[i+1]=imageData.data[i+2]=val;}
+  ctx.putImageData(imageData,0,0);
+  const dataURL=canvas.toDataURL('image/png');
+  const {data}=await ocrWorker.recognize(dataURL);
+  const text=data.text.trim()||'No text detected'; output.innerText=text; speak(text);
+});
+
+async function describeScene(){ if(!model){ output.innerText='Model not loaded yet.'; return; } if(!video.srcObject){ output.innerHTML=`<span class='error'>Camera not connected. Grant permissions or use HTTPS/localhost.</span>`; return; }
+  const predictions=await model.detect(video); if(predictions.length===0){output.innerText='No objects detected.'; speak('I do not see any objects.'); return;}
+  const counts={}; predictions.forEach(p=>{counts[p.class]=(counts[p.class]||0)+1;});
+  const descArr=[]; for(const cls in counts){const num=counts[cls]; descArr.push(num===1?`1 ${cls}`:`${num} ${cls}s`);}
+  const desc=`I see ${descArr.join(', ')}`; output.innerText=desc; speak(desc);
+}
+describeBtn.addEventListener('click',async()=>{ await describeScene();});
+
+function speak(text){ if(!('speechSynthesis' in window)) return; const utter=new SpeechSynthesisUtterance(text); utter.lang='en-US'; utter.rate=1.0; utter.pitch=1.0; window.speechSynthesis.cancel(); window.speechSynthesis.speak(utter);}
+</script>
+</body>
+</html>
